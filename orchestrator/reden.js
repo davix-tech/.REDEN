@@ -3589,24 +3589,37 @@ cron.schedule("* * * * *", async () => {
               .map((part) => [part.type, Number(part.value)])
           );
 
-          const morning = local.hour === 8 && local.minute < 10;
-          const evening = local.hour === 18 && local.minute < 10;
-          if (!morning && !evening) continue;
+          // Reports become due at their local scheduled hour and remain due
+          // until sent. This allows recovery after restarts or missed cron ticks.
+          const dueReports = [];
+          if (local.hour >= 8) dueReports.push(true);
+          if (local.hour >= 18) dueReports.push(false);
+          if (!dueReports.length) continue;
 
-          const type = morning ? "MORNING_REPORT" : "EVENING_REPORT";
           const localDay = getSiteDayBounds(timeZone, now);
-          const sent = await client.query(`
-            SELECT 1 FROM email_logs
-            WHERE site_id = $1 AND type = $2 AND status = 'SENT'
-              AND created_at >= $3 AND created_at < $4
-            LIMIT 1
-          `, [site.site_id, type, localDay.startUTC, localDay.endUTC]);
-          if (sent.rowCount) continue;
 
-          const period = getSiteDayBounds(
-            timeZone,
-            morning ? new Date(now.getTime() - 86400000) : now
-          );
+          for (const morning of dueReports) {
+            const type = morning ? "MORNING_REPORT" : "EVENING_REPORT";
+            const sent = await client.query(`
+              SELECT 1 FROM email_logs
+              WHERE site_id = $1 AND type = $2
+                AND created_at >= $3 AND created_at < $4
+                AND (
+                  status = 'SENT'
+                  OR (status = 'FAILED' AND created_at >= NOW() - INTERVAL '15 minutes')
+                )
+              LIMIT 1
+            `, [site.site_id, type, localDay.startUTC, localDay.endUTC]);
+            if (sent.rowCount) continue;
+
+            console.info("[MERCHANT REPORT DELIVERY ATTEMPT]", {
+              siteId: site.site_id, type
+            });
+
+            const period = getSiteDayBounds(
+              timeZone,
+              morning ? new Date(now.getTime() - 86400000) : now
+            );
           const result = await client.query(`
             WITH events AS (
               SELECT event, session_id, payload
@@ -3681,17 +3694,25 @@ cron.schedule("* * * * *", async () => {
             intelligence
           });
 
-          if (!sentResult?.ok) {
-            console.error("[MERCHANT REPORT DELIVERY FAILED]", {
-              siteId: site.site_id, type, error: sentResult?.error
-            });
-            continue;
-          }
+            if (!sentResult?.ok) {
+              console.error("[MERCHANT REPORT DELIVERY FAILED]", {
+                siteId: site.site_id, type, error: sentResult?.error
+              });
+              await client.query(`
+                INSERT INTO email_logs (site_id, type, status, created_at)
+                VALUES ($1, $2, 'FAILED', NOW())
+              `, [site.site_id, type]);
+              continue;
+            }
 
-          await client.query(`
-            INSERT INTO email_logs (site_id, type, status, created_at)
-            VALUES ($1, $2, 'SENT', NOW())
-          `, [site.site_id, type]);
+            await client.query(`
+              INSERT INTO email_logs (site_id, type, status, created_at)
+              VALUES ($1, $2, 'SENT', NOW())
+            `, [site.site_id, type]);
+            console.info("[MERCHANT REPORT DELIVERY SUCCEEDED]", {
+              siteId: site.site_id, type
+              });
+          }
         } catch (siteError) {
           console.error("[MERCHANT REPORT SITE ERROR]", {
             siteId: site.site_id, error: siteError
